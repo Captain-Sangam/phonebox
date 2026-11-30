@@ -293,8 +293,9 @@ public sealed class SlackMonitor : BackgroundService
             }
             if (!IsActive(token)) return;
             _checked[key] = now;
-            if (holder is null) continue; // not answered: the items wait for their mark
-            if (ParseTs(Text(holder["last_read"])) is { } mark)
+            // an unavailable lookup (holder null: not_in_channel, channel_not_found, …) is no mark, never the cached one,
+            // so an item found since is not judged on a stale mark
+            if (holder is not null && ParseTs(Text(holder["last_read"])) is { } mark)
             {
                 _lastRead[key] = mark;
                 _noMark.Remove(key);
@@ -302,7 +303,7 @@ public sealed class SlackMonitor : BackgroundService
             else
             {
                 _lastRead.Remove(key);
-                _noMark.Add(key); // e.g. a thread you do not follow, or a channel you have not joined
+                _noMark.Add(key); // e.g. a thread you do not follow, a channel you have not joined or can no longer see
             }
         }
 

@@ -290,6 +290,49 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task AnUnavailableReadMarkLookupDropsTheCachedMark()
+    {
+        _slack.Direct.Add(Match("D1", Ts(5), im: true, text: "old"));
+        _slack.ConversationMarks["D1"] = "1.000000"; // an old mark: everything after it is unread
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal("old", Assert.Single(monitor.Snapshot(true).Items).Text);
+
+        // a new message, and the conversation's lookup is now not_in_channel
+        _slack.Direct.Add(Match("D1", Ts(0), im: true, text: "new"));
+        _slack.Override = m => m == "conversations.info" ? FakeSlack.Respond(FakeSlack.Error("not_in_channel")) : null;
+        await Poll(monitor);
+        Assert.True(monitor.Snapshot(true).Connected);
+        Assert.Empty(monitor.Snapshot(true).Items); // not judged on the old mark: no mark, so not shown
+
+        _slack.Calls.Clear();
+        await Poll(monitor); // and not looked up again at every poll
+        Assert.DoesNotContain(_slack.Calls, c => c.Method == "conversations.info");
+    }
+
+    [Fact]
+    public async Task AThreadIsNotJudgedOnItsConversationsCachedMarkOnceThatLookupIsUnavailable()
+    {
+        var parent = Ts(60);
+        _slack.Mentions.Add(Match("C1", Ts(30), thread: parent, text: "<@UME> old reply"));
+        _slack.ThreadMarks["C1:" + parent] = null;   // a thread you do not follow: its conversation's mark counts
+        _slack.ConversationMarks["C1"] = "1.000000"; // an old mark
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None); // the thread's mark
+        await Poll(monitor);                        // then the conversation's
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+
+        _slack.Mentions.Add(Match("C1", Ts(0), thread: parent, text: "<@UME> new reply"));
+        _slack.Override = m => m == "conversations.info" ? FakeSlack.Respond(FakeSlack.Error("not_in_channel")) : null;
+        _slack.Calls.Clear();
+        await Poll(monitor);
+        Assert.Contains(_slack.Calls, c => c.Method == "conversations.info");
+        Assert.True(monitor.Snapshot(true).Connected);
+        Assert.Equal(0, monitor.Snapshot(true).Count);
+        Assert.Empty(monitor.Snapshot(true).Items);
+    }
+
+    [Fact]
     public async Task ASearchAtItsCapWhoseOldestMatchIsReadGivesNoPlus()
     {
         for (var i = 0; i < 50; i++) _slack.Mentions.Add(Match("C" + (i % 3), Ts(100 + i)));
@@ -530,7 +573,9 @@ public sealed class SlackMonitorTests : IDisposable
         // a message already read in Slack, from a new person in a new conversation: its lookups get the error
         _slack.Direct.Add(Match("D2", Ts(0), user: "UBOB", im: true, text: "read already"));
         _slack.ConversationMarks["D2"] = Ts(0, 1);
-        _slack.Override = m => m == method ? FakeSlack.Respond(FakeSlack.Error(error)) : null;
+        // only D2's and UBOB's lookups (the call being answered is the last one recorded): D1's mark is fetched as usual
+        _slack.Override = m => m == method && _slack.Calls[^1].Uri.Query is var q && (q.Contains("D2") || q.Contains("UBOB"))
+            ? FakeSlack.Respond(FakeSlack.Error(error)) : null;
         await Poll(monitor);
         var s = monitor.Snapshot(true);
         Assert.DoesNotContain(s.Items, i => i.Text == "read already");

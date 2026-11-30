@@ -126,8 +126,9 @@ Every minute, while Slack is on and an enabled page has a Slack widget, the agen
 After a failure the agent waits 2 minutes. When Slack is busy (HTTP 429), it waits as long as Slack asks, up to an
 hour, and at least a minute, longer after each new 429 (up to 15 minutes).
 
-A name or a read position that Slack says is not there for you (a channel that you left, a person that you cannot see)
-is skipped. Any other error ends the poll: the list from before stays, with the error, and the agent tries again 2
+A name that Slack says is not there for you (a person that you cannot see) is skipped. A read position that Slack says
+is not there for you (a channel that you left) counts as no read position, so its messages are not shown. Any other
+error ends the poll: the list from before stays, with the error, and the agent tries again 2
 minutes later. So a message is never shown as unread because Slack did not answer.
 
 When Slack refuses the token, the agent clears the list and asks Slack nothing more until you paste a new token, or
