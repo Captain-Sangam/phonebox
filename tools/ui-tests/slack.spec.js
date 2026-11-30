@@ -147,6 +147,17 @@ test('the Slack widget in Arabic, small', async ({ page }) => {
   await expect(nothing.locator('.empty')).toHaveText('لا توجد إشارات أو رسائل مباشرة غير مقروءة');
 });
 
+for (const [language, w, h] of [['ar', 3, 2], ['en', 6, 4]]) {
+  test(`the header shows the whole title next to the unread count (${language}, ${w}x${h})`, async ({ page }) => {
+    const box = await show(page, { language, w, h });
+    await expect(box.locator('.st-count')).toBeVisible();
+    await expect(box.locator('.st-count')).toContainText('4');
+    await expect(box.locator('.w-title')).toHaveText(/slack/i);
+    // the title hides its overflow: a cut title is wider inside than its box
+    expect(await box.locator('.w-title').evaluate((t) => t.scrollWidth <= t.clientWidth && t.clientWidth > 0)).toBe(true);
+  });
+}
+
 test('a removed Slack token stays removed after typing in the field and emptying it again', async ({ page }) => {
   await page.goto('/panel/style.css');
   await page.evaluate(() => localStorage.setItem('pb-demo-config', JSON.stringify({
