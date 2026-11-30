@@ -71,8 +71,33 @@ test('without "Show message text" a row has the kind, the sender with the conver
   await expect(box).not.toContainText('null');
 });
 
+test('each Slack widget shows the text only with its own "Show message text" on', async ({ page }) => {
+  // one answer for both: it carries the text because one widget asks for it
+  await answerSlack(page, { enabled: true, snapshot: SNAPSHOT({ count: 1,
+    items: [{ kind: 'dm', sender: 'Ada', conversation: 'Ada', at: at(2), text: 'private text' }] }) });
+  await page.goto('/panel/');
+  await page.evaluate(() => {
+    localStorage.clear();
+    localStorage.setItem('pb-demo-config', JSON.stringify({
+      night: { enabled: false }, rules: [], shortcuts: [], display: { language: 'en' },
+      pages: [{ id: 'one', title: 'One', widgets: [
+        { id: 'on', type: 'slack', x: 0, y: 0, w: 6, h: 4, options: { text: true } },
+        { id: 'off', type: 'slack', x: 6, y: 0, w: 6, h: 4, options: {} },
+      ] }],
+    }));
+  });
+  await page.reload();
+  await expect(page.locator('body')).not.toHaveClass(/\bnight\b/);
+  const boxes = page.locator('.w-slack');
+  await expect(boxes).toHaveCount(2);
+  await expect(boxes.locator('.sl-row')).toHaveCount(2);
+  await expect(boxes.locator('.sl-text')).toHaveCount(1);
+  await expect(boxes.first().locator('.sl-text')).toHaveText('private text');
+  await expect(boxes.nth(1).locator('.sl-text')).toHaveCount(0);
+});
+
 test('a count found at a search cap reads as a lower bound', async ({ page }) => {
-  const box = await show(page, { answer: { enabled: true, snapshot: SNAPSHOT({ count: 3, capped: true,
+  const box = await show(page, { options: { text: true }, answer: { enabled: true, snapshot: SNAPSHOT({ count: 3, capped: true,
     items: [{ kind: 'mention', sender: 'Bob', conversation: '#ops', at: at(5), text: '<img src=x onerror=alert(1)> &amp; done' }] }) } });
   await expect(box.locator('.st-count')).toHaveText('3+ unread');
   await expect(box.locator('.sl-text')).toHaveText('<img src=x onerror=alert(1)> &amp; done');

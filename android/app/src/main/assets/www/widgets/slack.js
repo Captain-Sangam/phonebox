@@ -4,13 +4,14 @@ import { every } from './helpers.js';
 
 // ---------------------------------------------------------------- Slack: unread mentions and direct messages
 // The agent polls Slack with the user's own token and keeps the last list; the widget reads it from /api/slack. The text
-// comes only with the widget's "Show message text" on, and is shown with textContent (h), so markup in it stays literal.
+// comes only while a widget has "Show message text" on, and each widget shows it only with its own option on (the answer is
+// shared). It is shown with textContent (h), so markup in it stays literal.
 
 const ago = (ms) => (Date.now() - ms < 60_000 ? t('time.justNow') : t('time.ago', { dur: shortDur(Date.now() - ms) }));
 
 W.slack = {
   needs: ['tick'],
-  create(box) {
+  create(box, { o }) {
     let data = null, failed = false, lastKey = '';
     const load = () => api('/slack', 'GET', 5000).then((r) => { data = r; failed = false; }, () => { failed = true; });
     const render = () => {
@@ -26,8 +27,9 @@ W.slack = {
       if (!s.updated) { box.replaceChildren(title, h('div', 'empty', s.error || t('panel.connecting'))); return; }
       const rows = (s.items || []).map((m) => {
         const line = h('span', 'sl-line', h('b', null, m.sender), m.conversation !== m.sender ? h('span', 'sl-where', m.conversation) : null);
-        // no text line without the option (or once a kept list is an hour old): the sender, the conversation and the time
-        const text = m.text ? h('small', 'sl-text', m.text) : null;
+        // no text line without this widget's own option (or once a kept list is an hour old): the sender, the conversation
+        // and the time
+        const text = o.text === true && m.text ? h('small', 'sl-text', m.text) : null;
         line.dir = 'auto'; // people write in their own language, whatever the panel's
         if (text) text.dir = 'auto';
         return h('div', 'sl-row', h('span', 'sl-kind', m.kind === 'dm' ? '✉' : '@'), h('span', 'sl-info', line, text),
