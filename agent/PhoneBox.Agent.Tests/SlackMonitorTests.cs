@@ -835,13 +835,7 @@ public sealed class SlackMonitorTests : IDisposable
     private sealed class FakeTime(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;
-        /// <summary>Runs at each clock read, before it returns: a test can act at that moment of the monitor's work.</summary>
-        public Action? OnRead;
-        public override DateTimeOffset GetUtcNow()
-        {
-            OnRead?.Invoke();
-            return Now;
-        }
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     /// <summary>Slack's Web API, as far as the monitor uses it.</summary>
