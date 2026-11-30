@@ -24,7 +24,7 @@ public sealed class SlackMonitorTests : IDisposable
 
     // ---------------------------------------------------------------- set-up
 
-    private static string Json(bool enabled = true, string? token = Token, bool widget = true, bool pageEnabled = true, bool text = false) =>
+    private static string Json(bool enabled = true, string? token = Token, bool widget = true, bool pageEnabled = true, bool text = true) =>
         JsonSerializer.Serialize(new
         {
             slack = new { enabled, token },
@@ -431,18 +431,33 @@ public sealed class SlackMonitorTests : IDisposable
         _slack.Direct.Add(Match("D1", Ts(1), im: true, text: "private text"));
         _slack.ConversationMarks["D1"] = "1.000000";
         _slack.People["UANN"] = "Ann";
-        var (store, monitor) = Start(Json());
-        Assert.False(SlackMonitor.TextWanted(store.Get())); // off by default
+        var (store, monitor) = Start(Json(text: false));
+        Assert.False(SlackMonitor.TextWanted(store.Get()));
         await monitor.Tick(CancellationToken.None);
         var item = Assert.Single(monitor.Snapshot(false).Items);
         Assert.Equal(new SlackMessage("dm", "Ann", "Ann", item.At, null), item);
         Assert.DoesNotContain("private text", JsonSerializer.Serialize(monitor.Snapshot(false)));
-        Assert.Equal("private text", Assert.Single(monitor.Snapshot(true).Items).Text);
+        Assert.Null(Assert.Single(monitor.Snapshot(true).Items).Text); // the option is off
 
         Assert.Null(store.Save(Json(text: true)));
         Assert.True(SlackMonitor.TextWanted(store.Get()));
+        Assert.Equal("private text", Assert.Single(monitor.Snapshot(true).Items).Text);
+        Assert.Null(Assert.Single(monitor.Snapshot(false).Items).Text);
         Assert.Null(store.Save(Json(text: true, pageEnabled: false))); // only a widget on an enabled page counts
         Assert.False(SlackMonitor.TextWanted(store.Get()));
+    }
+
+    [Fact]
+    public async Task SnapshotChecksTheTextOptionAgainstItsOwnConfigRead()
+    {
+        _slack.Direct.Add(Match("D1", Ts(1), im: true, text: "private text"));
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (store, monitor) = Start(Json(text: true));
+        await monitor.Tick(CancellationToken.None);
+        var includeText = SlackMonitor.TextWanted(store.Get()); // /api/slack reads the option: on
+        Assert.True(includeText);
+        Assert.Null(store.Save(Json(text: false)));              // a settings save turns it off before Snapshot reads the config
+        Assert.Null(Assert.Single(monitor.Snapshot(includeText).Items).Text);
     }
 
     [Fact]

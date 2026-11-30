@@ -120,7 +120,8 @@ public sealed class SlackMonitor : BackgroundService
     private static string TokenOf(AgentConfig cfg) => cfg.Slack.Token?.Trim() ?? "";
 
     /// <summary>
-    /// The cached snapshot for the phone; never calls Slack. The text only with includeText, and only while the list is at
+    /// The cached snapshot for the phone; never calls Slack. The text only with includeText while this config read still
+    /// has the option on (a save between the caller's read and this one can only remove it), and only while the list is at
     /// most an hour old: when the polls keep failing, the kept list loses its text.
     /// </summary>
     public SlackSnapshot Snapshot(bool includeText)
@@ -130,7 +131,7 @@ public sealed class SlackMonitor : BackgroundService
         if (!cfg.Slack.Enabled || !WidgetWanted(cfg) || published.Token != TokenOf(cfg)) return Empty(null);
         var s = published.Value;
         var fresh = s.Updated is { } updated && _time.GetUtcNow() - DateTimeOffset.FromUnixTimeMilliseconds(updated) <= TextFor;
-        return includeText && fresh ? s : s with { Items = s.Items.Select(m => m with { Text = null }).ToArray() };
+        return includeText && TextWanted(cfg) && fresh ? s : s with { Items = s.Items.Select(m => m with { Text = null }).ToArray() };
     }
 
     private bool IsActive(string token)
