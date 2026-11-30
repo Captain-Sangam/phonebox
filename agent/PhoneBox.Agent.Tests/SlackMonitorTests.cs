@@ -1244,19 +1244,103 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
-    public async Task TheToastHistoryForgetsItemsOlderThanTheOldestMatch()
+    public async Task AToastedItemThatReturnsAfterANewerOneIsNotToastedAgain()
+    {
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        var a = Match("D1", Ts(0, 1), im: true);
+        _slack.Direct.Add(a);
+        await Poll(monitor);
+        _slack.Direct.Insert(0, Match("D2", Ts(0, 1), im: true)); // newer
+        await Poll(monitor);
+        Assert.Equal(2, Toasts().Count);
+        _slack.Direct.Remove(a); // it leaves while the newer one stays
+        await Poll(monitor);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        _slack.Direct.Add(a);
+        await Poll(monitor);
+        Assert.Equal(2, monitor.Snapshot(true).Count);
+        Assert.Equal(2, Toasts().Count);
+    }
+
+    [Fact]
+    public async Task AToastedItemPushedOffItsCappedPageIsNotToastedAgain()
+    {
+        _slack.ConversationMarks["C1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        var x = Match("C1", Ts(0, 1), text: "<@UME> x");
+        _slack.Mentions.Add(x);
+        await Poll(monitor);
+        Assert.Single(Toasts());
+        _time.Now += TimeSpan.FromHours(1);
+        _slack.Mentions.Clear();
+        Fill(_slack.Mentions, 1); // 50 newer read mentions
+        _slack.Mentions.Add(x); // off the page, still listed and unread
+        for (var i = 0; i < 3; i++) await Poll(monitor);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
+    public async Task TheToastHistoryStaysBoundedWhileAnOldMentionStaysListed()
+    {
+        _slack.Date = _time.Now;
+        _slack.Mentions.Add(Match("C1", Ts(60), text: "<@UME> old")); // found at the baseline, and in every answer
+        _slack.ConversationMarks["C1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        for (var i = 0; i < 5; i++)
+        {
+            _slack.ConversationMarks["D" + i] = "1.000000";
+            _slack.Direct.Clear(); // new direct messages roll through
+            _slack.Direct.Add(Match("D" + i, Ts(0, 1), im: true));
+            await Poll(monitor);
+        }
+        Assert.Equal(5, Toasts().Count);
+        _time.Now += TimeSpan.FromDays(1);
+        _slack.Date = _time.Now;
+        _slack.ConversationMarks["D5"] = "1.000000";
+        _slack.Direct.Clear();
+        _slack.Direct.Add(Match("D5", Ts(0, 1), im: true));
+        await Poll(monitor);
+        Assert.Equal(6, Toasts().Count);
+        Assert.Equal(1, monitor.ToastedCount);
+    }
+
+    [Fact]
+    public async Task TheBaselineIsTheDateOfTheMentionSearchNotOfALaterAnswer()
+    {
+        var t = _time.Now;
+        _slack.OnCall = method => _slack.Date = method == "search.messages" ? t : t.AddMinutes(5);
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = "1.000000";
+        _slack.Direct.Add(Match("D1", Ts(60), im: true)); // its read-mark lookup answers last, with a later Date
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _slack.Direct.Insert(0, Match("D2", Ts(-2), im: true)); // sent between the search's answer and the lookup's
+        await Poll(monitor);
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
+    public async Task TheToastHistoryKeepsListedItemsAndForgetsTheOthersADayOld()
     {
         var (_, monitor) = Start(Json(toast: true));
         await monitor.Tick(CancellationToken.None); // the baseline
         for (var i = 0; i < 5; i++)
         {
             _slack.ConversationMarks["D" + i] = "1.000000";
-            _slack.Direct.Clear(); // the last item leaves, and is now older than the oldest match
+            _slack.Direct.Clear(); // the last item leaves the list
             _slack.Direct.Add(Match("D" + i, Ts(0, 1), im: true));
             await Poll(monitor);
         }
         Assert.Equal(5, Toasts().Count);
-        Assert.Equal(1, monitor.ToastedCount);
+        Assert.Equal(5, monitor.ToastedCount); // not a day old yet
+        _time.Now += TimeSpan.FromDays(1);
+        await Poll(monitor);
+        Assert.Equal(1, monitor.ToastedCount); // the listed one stays, though it is more than a day old
+        Assert.Equal(5, Toasts().Count);
     }
 
     [Fact]

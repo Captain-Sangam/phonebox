@@ -94,7 +94,6 @@ public sealed class SlackMonitor : BackgroundService
     private int _failures;
     private decimal? _toastBaseline; // when the toasts started: the first successful poll with the option on
     private readonly HashSet<string> _toasted = new(StringComparer.Ordinal); // items present then, or toasted since
-    private DateTimeOffset? _slackNow; // the Date of Slack's last successful answer
     internal int ToastedCount => _toasted.Count;
 
     public SlackMonitor(ConfigStore config, PushStore push, ILogger<SlackMonitor> log)
@@ -243,7 +242,8 @@ public sealed class SlackMonitor : BackgroundService
             var extra = granted.Except(Scopes, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             _extraScopes = extra.Length > 0 ? extra : null;
         }
-        var mentions = await Search($"<@{_me}>", token, ct);
+        var slackNow = DateTimeOffset.MinValue; // Slack's time at this poll: the Date of this answer, else the computer's clock then
+        var mentions = await Search($"<@{_me}>", token, ct, h => slackNow = h.Date ?? _time.GetUtcNow());
         if (!IsActive(token)) return;
         var direct = await Search("to:me", token, ct);
         if (!IsActive(token)) return;
@@ -339,7 +339,7 @@ public sealed class SlackMonitor : BackgroundService
         if (!IsActive(token)) return;
         _published = new(new(true, null, now.ToUnixTimeMilliseconds(), unread.Count, capped,
             unread.Take(MaxPhoneItems).Select(Project).ToArray()), token);
-        Toast(unread, now, matches.Min(m => ParseTs(Text(m["ts"]))) ?? decimal.MinValue);
+        Toast(unread, slackNow);
     }
 
     /// <summary>
@@ -350,12 +350,12 @@ public sealed class SlackMonitor : BackgroundService
     /// the conversation, never the text, whatever "Show message text" says: the phone keeps its last toasts. The phone
     /// shows one toast at a time, so a poll sends one at most: two or more new items make a summary titled with their
     /// number ("Slack (5)") that names up to two senders and the number of the other senders ("Ann, Bob +1").
-    /// The baseline is Slack's time at that poll (the Date of its last answer), or the computer's clock when Slack sent none.
-    /// An item is remembered as toasted until it is at or before the baseline or older than <paramref name="oldest"/>, the
-    /// oldest match of this poll's two searches: it can then never toast or never be found again. When both searches are
-    /// empty, only the baseline prunes, so one empty answer from Slack does not wipe the history.
+    /// Slack's time at a poll is the Date of its mention search's answer, or the computer's clock when Slack sent none; the
+    /// baseline is Slack's time at that poll. An item is remembered as toasted while the list holds it, unless it is at or
+    /// before the baseline (it can never toast). Any other item is forgotten once it is more than a day older than
+    /// <paramref name="slackNow"/>, Slack's time at this poll.
     /// </summary>
-    private void Toast(List<Item> unread, DateTimeOffset now, decimal oldest)
+    private void Toast(List<Item> unread, DateTimeOffset slackNow)
     {
         if (!ToastWanted(_config.Get()))
         {
@@ -367,13 +367,15 @@ public sealed class SlackMonitor : BackgroundService
         if (_toastBaseline is not { } baseline)
         {
             // Slack's time, not the computer's: a clock that runs fast would hide new items
-            _toastBaseline = (_slackNow ?? now).ToUnixTimeMilliseconds() / 1000m;
+            _toastBaseline = slackNow.ToUnixTimeMilliseconds() / 1000m;
             _toasted.UnionWith(_items.Keys);
             return;
         }
         var fresh = unread.Where(i => i.Ts > baseline && !_toasted.Contains(i.Id)).OrderBy(i => i.Ts).Select(Project).ToList();
         _toasted.UnionWith(unread.Where(i => i.Ts > baseline).Select(i => i.Id)); // the summarised ones too
-        _toasted.RemoveWhere(id => ParseTs(id[(id.LastIndexOf(':') + 1)..]) is not { } ts || ts <= baseline || ts < oldest);
+        var dayAgo = slackNow.AddDays(-1).ToUnixTimeMilliseconds() / 1000m;
+        _toasted.RemoveWhere(id => ParseTs(id[(id.LastIndexOf(':') + 1)..]) is not { } ts || ts <= baseline
+            || (ts < dayAgo && !_items.ContainsKey(id)));
         void Notify(string title, string text) => _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text }));
         if (fresh.Count == 0) return;
         if (fresh.Count == 1)
@@ -440,9 +442,9 @@ public sealed class SlackMonitor : BackgroundService
             .Concat(matches.SelectMany(m => MentionedUser.Matches(Text(m["text"]) ?? "").Select(x => x.Groups[1].Value)))
             .OfType<string>().Distinct(StringComparer.Ordinal);
 
-    private async Task<List<JsonNode>> Search(string query, string token, CancellationToken ct)
+    private async Task<List<JsonNode>> Search(string query, string token, CancellationToken ct, Action<HttpResponseHeaders>? headers = null)
     {
-        var r = await Call("search.messages", [("query", query), ("sort", "timestamp"), ("sort_dir", "desc"), ("count", SearchCount.ToString(CultureInfo.InvariantCulture))], token, ct);
+        var r = await Call("search.messages", [("query", query), ("sort", "timestamp"), ("sort_dir", "desc"), ("count", SearchCount.ToString(CultureInfo.InvariantCulture))], token, ct, headers);
         return (r["messages"]?["matches"] as JsonArray ?? []).OfType<JsonNode>().ToList();
     }
 
@@ -471,7 +473,6 @@ public sealed class SlackMonitor : BackgroundService
         catch (JsonException) { throw new SlackErrorException("Slack returned an unreadable response."); }
         if (body is not null && Bool(body["ok"]))
         {
-            _slackNow = response.Headers.Date;
             headers?.Invoke(response.Headers);
             return body;
         }
