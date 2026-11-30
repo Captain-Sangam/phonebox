@@ -175,7 +175,7 @@ test('a removed Slack token stays removed after typing in the field and emptying
 });
 
 test('Settings warns when the Slack token has scopes the widget does not need', async ({ page }) => {
-  await answerSlack(page, { enabled: true, snapshot: SNAPSHOT({ extraScopes: ['admin', 'chat:write'] }) });
+  await answerSlack(page, { extraScopes: ['admin', 'chat:write'] }); // /api/slack/scopes, the settings page's own path
   await page.goto('/panel/style.css');
   await page.evaluate(() => localStorage.setItem('pb-demo-config', JSON.stringify({
     display: { language: 'en', theme: 'default' }, pages: [], slack: { enabled: true, tokenSet: true },

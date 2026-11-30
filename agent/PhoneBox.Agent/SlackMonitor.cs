@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace PhoneBox.Agent;
@@ -13,11 +12,9 @@ public sealed record SlackMessage(string Kind, string Sender, string Conversatio
 
 /// <summary>
 /// Count: every unread item found. Capped: a search returned its 50-match cap and the oldest of them is unread, so older
-/// unread items may be missing and the count is a lower bound. ExtraScopes: the token's scopes outside the manifest in
-/// docs/SLACK.md, for the settings page's warning; left out when there are none.
+/// unread items may be missing and the count is a lower bound.
 /// </summary>
-public sealed record SlackSnapshot(bool Connected, string? Error, long? Updated, int Count, bool Capped, IReadOnlyList<SlackMessage> Items,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? ExtraScopes = null);
+public sealed record SlackSnapshot(bool Connected, string? Error, long? Updated, int Count, bool Capped, IReadOnlyList<SlackMessage> Items);
 
 internal sealed class SlackErrorException(string message, string? code = null, bool rateLimited = false, TimeSpan? retryAfter = null)
     : Exception(message)
@@ -84,7 +81,7 @@ public sealed class SlackMonitor : BackgroundService
     private string? _token;
     private string? _me;
     private string? _meName;
-    private string[]? _extraScopes;
+    private volatile string[]? _extraScopes;
     private bool _rejected; // Slack refused this token: no call until the token changes or Slack or the widget is off and on
     private readonly Dictionary<string, Item> _items = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _people = new(StringComparer.Ordinal);
@@ -117,6 +114,9 @@ public sealed class SlackMonitor : BackgroundService
         cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == "slack" && w.Bool("text") == true);
 
     private static string TokenOf(AgentConfig cfg) => cfg.Slack.Token?.Trim() ?? "";
+
+    /// <summary>The token's scopes outside the manifest in docs/SLACK.md, for the settings page's warning; never in the snapshot.</summary>
+    public IReadOnlyList<string> ExtraScopes() => _extraScopes ?? [];
 
     /// <summary>
     /// The cached snapshot for the phone; never calls Slack. The text only with includeText while this config read still
@@ -320,7 +320,7 @@ public sealed class SlackMonitor : BackgroundService
         var capped = CapReached(mentions) || CapReached(direct);
         if (!IsActive(token)) return;
         _published = new(new(true, null, now.ToUnixTimeMilliseconds(), unread.Count, capped,
-            unread.Take(MaxPhoneItems).Select(Project).ToArray(), _extraScopes), token);
+            unread.Take(MaxPhoneItems).Select(Project).ToArray()), token);
     }
 
     /// <summary>

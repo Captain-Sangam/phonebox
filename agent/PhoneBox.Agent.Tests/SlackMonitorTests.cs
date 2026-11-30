@@ -655,18 +655,27 @@ public sealed class SlackMonitorTests : IDisposable
     [Fact]
     public async Task ScopesOutsideTheManifestAreListedForTheSettingsPage()
     {
-        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         _slack.Scopes = string.Join(",", SlackMonitor.Scopes);
         var (store, monitor) = Start(Json());
         await monitor.Tick(CancellationToken.None);
-        Assert.Null(monitor.Snapshot(true).ExtraScopes);
-        Assert.DoesNotContain("extraScopes", JsonSerializer.Serialize(monitor.Snapshot(true), web)); // left out when none
+        Assert.Empty(monitor.ExtraScopes());
 
         _slack.Scopes = "search:read, chat:write,users:read,admin";
         Assert.Null(store.Save(Json(token: "xoxp-new-token-2"))); // a new token: auth.test again
         await monitor.Tick(CancellationToken.None);
-        Assert.Equal(["admin", "chat:write"], monitor.Snapshot(true).ExtraScopes);
-        Assert.Contains("\"extraScopes\":[\"admin\",\"chat:write\"]", JsonSerializer.Serialize(monitor.Snapshot(true), web));
+        Assert.Equal(["admin", "chat:write"], monitor.ExtraScopes());
+    }
+
+    [Fact]
+    public async Task ThePhonesSnapshotHasNoScopes()
+    {
+        _slack.Scopes = "search:read, chat:write,users:read,admin";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.NotEmpty(monitor.ExtraScopes());
+        var shown = JsonSerializer.Serialize(monitor.Snapshot(true), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.DoesNotContain("scope", shown, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("chat:write", shown);
     }
 
     // ---------------------------------------------------------------- errors

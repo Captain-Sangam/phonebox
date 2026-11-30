@@ -655,6 +655,7 @@ public class LanTests
     [InlineData("/api/steam/games", false)]
     [InlineData("/api/slack", true)]
     [InlineData("/api/slack/x", false)]
+    [InlineData("/api/slack/scopes", false)]
     [InlineData("/api/lyrics", true)]
     [InlineData("/api/lyrics/search", false)]
     [InlineData("/api/llamaswap", true)]

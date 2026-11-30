@@ -867,6 +867,12 @@ app.MapGet("/api/slack", (SlackMonitor slack, ConfigStore cfg, HttpResponse res)
     var current = cfg.Get();
     return Results.Json(new { enabled = current.Slack.Enabled, snapshot = slack.Snapshot(SlackMonitor.TextWanted(current)) });
 });
+// The token's scopes outside the manifest, for the settings page's warning: not allowed over the LAN, so never on the phone.
+app.MapGet("/api/slack/scopes", (SlackMonitor slack, HttpResponse res) =>
+{
+    res.Headers.CacheControl = "no-store";
+    return Results.Json(new { extraScopes = slack.ExtraScopes() });
+});
 
 // Steam library from Steam's own files on this computer (no API key, no account): installed games, covers, the game
 // being played. Nothing is read while no Steam library widget is on an enabled page.

@@ -3175,11 +3175,11 @@ $('slackToken').oninput = () => {
   changed();
 };
 $('slackTokenRemove').onclick = () => { cfg.slack.token = ''; $('slackToken').value = ''; renderSlack(); changed(); };
-// a token with scopes outside the manifest: the agent lists them in /api/slack once it has asked Slack about the token
+// a token with scopes outside the manifest: the agent lists them in /api/slack/scopes (local only) once it has asked Slack about the token
 async function renderSlackScopes() {
   if (document.hidden || !cfg?.slack) return;
   let extra = [];
-  try { if (cfg.slack.enabled) extra = (await (await fetch('/api/slack', { cache: 'no-store' })).json())?.snapshot?.extraScopes || []; } catch (_) {}
+  try { if (cfg.slack.enabled) extra = (await (await fetch('/api/slack/scopes', { cache: 'no-store' })).json())?.extraScopes || []; } catch (_) {}
   $('slackScopes').textContent = extra.length ? t('s.slack.extraScopes', { scopes: extra.join(', ') }) : '';
   $('slackScopes').hidden = !extra.length;
 }
