@@ -67,7 +67,7 @@ public sealed class SlackMonitor : BackgroundService
     /// first found it; its read mark must be fetched after that (see Unread).
     /// </summary>
     private sealed record Item(string Id, string Channel, string? Thread, decimal Ts, string Kind, string? UserId, string? Username,
-        string? Conversation, string Text, DateTimeOffset SeenAt = default)
+        string? Conversation, string Text, DateTimeOffset SeenAt = default, bool InMentions = false, bool InDirect = false)
     {
         /// <summary>A thread reply's read mark is its thread's; any other item's is its conversation's.</summary>
         public string MarkKey => Thread is null ? Channel : Channel + ":" + Thread;
@@ -250,12 +250,22 @@ public sealed class SlackMonitor : BackgroundService
 
         var now = _time.GetUtcNow();
         var found = matches.Select(ToItem).OfType<Item>().ToList();
-        // both searches below their cap returned every match, so an item they no longer return was deleted in Slack;
-        // absence from a capped page proves nothing
-        if (mentions.Count < SearchCount && direct.Count < SearchCount)
-            foreach (var id in _items.Keys.Except(found.Select(i => i.Id)).ToList()) _items.Remove(id);
+        // an item neither search returns any more was deleted in Slack when it is newer than the oldest match on the page
+        // of each search that last found it (a capped page proves nothing about older times). A DM always matches to:me,
+        // so the DM page must cover it too
+        static decimal Oldest(List<JsonNode> page) => page.Count < SearchCount ? decimal.MinValue
+            : page.Min(m => ParseTs(Text(m["ts"]))) ?? decimal.MaxValue;
+        var inMentions = mentions.Select(ToItem).OfType<Item>().Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
+        var inDirect = direct.Select(ToItem).OfType<Item>().Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
+        var (m, d) = (Oldest(mentions), Oldest(direct));
+        foreach (var gone in _items.Values.Where(i => !inMentions.Contains(i.Id) && !inDirect.Contains(i.Id)
+            && (!i.InMentions || i.Ts > m) && (!(i.InDirect || i.Kind == "dm") || i.Ts > d)).ToList()) _items.Remove(gone.Id);
         foreach (var item in found)
-            _items[item.Id] = item with { SeenAt = _items.TryGetValue(item.Id, out var known) ? known.SeenAt : now };
+            _items[item.Id] = item with
+            {
+                SeenAt = _items.TryGetValue(item.Id, out var known) ? known.SeenAt : now,
+                InMentions = inMentions.Contains(item.Id), InDirect = inDirect.Contains(item.Id),
+            };
         foreach (var old in _items.Values.OrderByDescending(i => i.Ts).Skip(MaxItems).ToList()) _items.Remove(old.Id);
 
         // read marks: never fetched first, then the least recently checked; a mark with nothing unread waits 10 minutes more

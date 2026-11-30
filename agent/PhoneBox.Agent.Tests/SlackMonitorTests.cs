@@ -360,24 +360,133 @@ public sealed class SlackMonitorTests : IDisposable
         Assert.False(monitor.Snapshot(true).Capped);
     }
 
-    [Fact]
-    public async Task AMessageDeletedInSlackLeavesTheListOnceNeitherSearchIsAtItsCap()
+    /// <summary>Fifty matches, all read, one a minute from `newest` minutes ago: a page at its cap, newest first.</summary>
+    private void Fill(List<JsonObject> page, int newest, int count = 50)
     {
-        _slack.Direct.Add(Match("D1", Ts(1), im: true, text: "deleted later"));
-        _slack.ConversationMarks["D1"] = "1.000000";
-        for (var i = 0; i < 50; i++) _slack.Mentions.Add(Match("C1", Ts(100 + i)));
-        _slack.ConversationMarks["C1"] = Ts(0); // all read
+        var dm = page == _slack.Direct;
+        var channel = dm ? "DFILL" : "CFILL";
+        for (var i = 0; i < count; i++) page.Add(Match(channel, Ts(newest + i), im: dm));
+        _slack.ConversationMarks[channel] = Ts(-600);
+    }
+
+    private JsonObject Watched(bool dm, int minutesAgo) =>
+        dm ? Match("D1", Ts(minutesAgo), im: true, text: "watched") : Match("C9", Ts(minutesAgo), text: "watched");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMessageDeletedInSlackLeavesTheListThoughBothSearchesAreAtTheirCap(bool dm)
+    {
+        var (own, other) = dm ? (_slack.Direct, _slack.Mentions) : (_slack.Mentions, _slack.Direct);
+        own.Add(Watched(dm, 60));
+        Fill(own, 100);  // its own page reaches back past it
+        Fill(other, 1);  // the other page is capped and stops before it
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["C9"] = "1.000000";
         var (_, monitor) = Start(Json());
         await monitor.Tick(CancellationToken.None);
-        Assert.Equal("deleted later", Assert.Single(monitor.Snapshot(true).Items).Text);
+        Assert.Equal("watched", Assert.Single(monitor.Snapshot(true).Items).Text);
 
-        _slack.Direct.Clear();
-        await Poll(monitor); // the mention search is at its cap: a missing match proves nothing
-        Assert.Equal("deleted later", Assert.Single(monitor.Snapshot(true).Items).Text);
-
-        _slack.Mentions.RemoveAt(0); // 49 matches: both searches are complete
+        own.RemoveAt(0);
         await Poll(monitor);
         Assert.Empty(monitor.Snapshot(true).Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnItemOlderThanItsCappedPageStays(bool dm)
+    {
+        var own = dm ? _slack.Direct : _slack.Mentions; // the other search returns nothing: complete
+        Fill(own, 1, 49);
+        own.Add(Watched(dm, 60)); // the oldest of the 50
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["C9"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal("watched", Assert.Single(monitor.Snapshot(true).Items).Text);
+
+        own.Insert(0, Match(dm ? "DFILL" : "CFILL", Ts(0), im: dm)); // a newer match pushes it off the page
+        await Poll(monitor);
+        Assert.Equal("watched", Assert.Single(monitor.Snapshot(true).Items).Text);
+    }
+
+    [Fact]
+    public async Task AnItemOneSearchStillReturnsStays()
+    {
+        var both = Match("D1", Ts(60), im: true, text: "<@UME> watched");
+        _slack.Mentions.Add(both);
+        Fill(_slack.Mentions, 100); // the mention page reaches back past it
+        _slack.Direct.Add(both.DeepClone().AsObject());
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Single(monitor.Snapshot(true).Items);
+
+        _slack.Mentions.RemoveAt(0); // the mention is edited out: the message is still a DM
+        await Poll(monitor);
+        Assert.Single(monitor.Snapshot(true).Items);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ADirectMessageOlderThanTheCappedDmPageStaysWhenItsMentionIsEditedOut(bool im, bool mpim)
+    {
+        Fill(_slack.Direct, 1); // the DM page stops before it: only the mention search finds it
+        _slack.Mentions.Add(Match("D1", Ts(60), im: im, mpim: mpim, text: "<@UME> watched"));
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal("dm", Assert.Single(monitor.Snapshot(true).Items).Kind);
+
+        _slack.Mentions.Clear(); // the mention search is complete and no longer returns it; the message still exists
+        await Poll(monitor);
+        Assert.Single(monitor.Snapshot(true).Items);
+    }
+
+    [Fact]
+    public async Task AGroupMessageOnlyTheMentionSearchFindsStaysWhenOlderThanTheCappedMentionPage()
+    {
+        Fill(_slack.Mentions, 1, 49);
+        _slack.Mentions.Add(Match("G1", Ts(60), mpim: true, name: "mpdm-ann--bob--me-1", text: "<@UME> watched"));
+        _slack.ConversationMarks["G1"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal("dm", Assert.Single(monitor.Snapshot(true).Items).Kind);
+
+        _slack.Mentions.Insert(0, Match("CFILL", Ts(0))); // off the mention page; the complete DM search never had it
+        await Poll(monitor);
+        Assert.Single(monitor.Snapshot(true).Items);
+    }
+
+    [Fact]
+    public async Task AnItemAsOldAsACappedPagesOldestMatchStays()
+    {
+        Fill(_slack.Mentions, 1, 48);
+        _slack.Mentions.Add(Match("CFILL", Ts(60)));
+        _slack.Mentions.Add(Match("C9", Ts(60), text: "watched")); // the same time as the match before it
+        _slack.ConversationMarks["C9"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Single(monitor.Snapshot(true).Items);
+
+        _slack.Mentions.Insert(0, Match("CFILL", Ts(0))); // of the two at that time, only the other stays on the page
+        await Poll(monitor);
+        Assert.Single(monitor.Snapshot(true).Items);
+    }
+
+    [Fact]
+    public async Task ACappedPageWithNoReadableTimePrunesNothing()
+    {
+        _slack.Mentions.Add(Match("C9", Ts(60), text: "watched"));
+        _slack.ConversationMarks["C9"] = "1.000000";
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        Assert.Single(monitor.Snapshot(true).Items);
+
+        _slack.Mentions.Clear();
+        for (var i = 0; i < 50; i++) _slack.Mentions.Add(Match("CFILL", "soon"));
+        await Poll(monitor);
+        Assert.Single(monitor.Snapshot(true).Items);
     }
 
     [Fact]
