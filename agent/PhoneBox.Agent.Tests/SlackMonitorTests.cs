@@ -1163,6 +1163,56 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task TurningTheToastOptionOffDuringAPollAndOnBeforeTheNextStartsANewBaseline()
+    {
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (store, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _slack.Direct.Add(Match("D1", Ts(0, 1), im: true)); // arrives while the option is off
+        _slack.OnCall = method => { if (method == "search.messages") Assert.Null(store.Save(Json(toast: false))); };
+        await Poll(monitor); // off while this poll waits for Slack
+        _slack.OnCall = null;
+        Assert.Null(store.Save(Json(toast: true)));
+        await Poll(monitor); // on again before this turn: a new baseline
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task TheBaselineIsInSlacksTimeWhenTheComputersClockRunsFast()
+    {
+        // the computer's clock is an hour ahead of Slack's
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = "1.000000";
+        _slack.Direct.Add(Match("D1", Ts(60), im: true));
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _slack.Direct.Add(Match("D2", Ts(59), im: true)); // sent after the baseline in Slack's time
+        await Poll(monitor);
+        Assert.Single(Toasts());
+        await Poll(monitor);
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
+    public async Task AToastedItemThatLeavesBothSearchesAndReturnsIsNotToastedAgain()
+    {
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        var match = Match("D1", Ts(0, 1), im: true);
+        _slack.Direct.Add(match);
+        await Poll(monitor);
+        Assert.Single(Toasts());
+        _slack.Direct.Clear();
+        await Poll(monitor);
+        Assert.Equal(0, monitor.Snapshot(true).Count);
+        _slack.Direct.Add(match);
+        await Poll(monitor);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
     public async Task ToastsAreOffByDefault()
     {
         var (_, monitor) = Start(Json());

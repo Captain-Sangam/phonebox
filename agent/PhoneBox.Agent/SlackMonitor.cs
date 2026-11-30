@@ -348,17 +348,24 @@ public sealed class SlackMonitor : BackgroundService
     /// the conversation, never the text, whatever "Show message text" says: the phone keeps its last toasts. The phone
     /// shows one toast at a time, so a poll sends one at most: two or more new items make a summary titled with their
     /// number ("Slack (5)") that names up to two senders and the number of the other senders ("Ann, Bob +1").
+    /// The baseline is in Slack's time: the newest item found then, or the computer's clock when none is found.
     /// </summary>
     private void Toast(List<Item> unread, DateTimeOffset now)
     {
-        if (!ToastWanted(_config.Get())) return; // Tick resets the baseline while the option is off
+        if (!ToastWanted(_config.Get()))
+        {
+            // turned off while this poll waited: as in Tick, so turning it on again before the next turn starts a new baseline
+            _toastBaseline = null;
+            _toasted.Clear();
+            return;
+        }
         if (_toastBaseline is not { } baseline)
         {
-            _toastBaseline = now.ToUnixTimeMilliseconds() / 1000m;
+            // Slack's time, not the computer's: a clock that runs fast would hide new items
+            _toastBaseline = _items.Count > 0 ? _items.Values.Max(i => i.Ts) : now.ToUnixTimeMilliseconds() / 1000m;
             _toasted.UnionWith(_items.Keys);
             return;
         }
-        _toasted.RemoveWhere(id => !_items.ContainsKey(id));
         var fresh = unread.Where(i => i.Ts > baseline && !_toasted.Contains(i.Id)).OrderBy(i => i.Ts).Select(Project).ToList();
         _toasted.UnionWith(unread.Where(i => i.Ts > baseline).Select(i => i.Id)); // the summarised ones too
         void Notify(string title, string text) => _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text }));
