@@ -5,7 +5,7 @@ const { test, expect } = require('@playwright/test');
 const at = (minutesAgo) => Date.now() - minutesAgo * 60000;
 const SNAPSHOT = (over) => ({ connected: true, error: null, updated: at(0.2), count: 0, capped: false, items: [], ...over });
 
-/** Answers GET /api/slack with body, in front of the demo's own mock. */
+/** Answers GET /api/slack with body, in front of the demo's own mock; fails it once window.slackFails is set. */
 async function answerSlack(page, body) {
   await page.addInitScript((body) => {
     // the fallback is fixed when the wrapper is handed out: demo.js keeps the first one as its "real" fetch
@@ -17,6 +17,7 @@ async function answerSlack(page, body) {
         return (input, init) => {
           const url = typeof input === 'string' ? input : input.url;
           if (!url.includes('/api/slack')) return fallback(input, init);
+          if (window.slackFails) return Promise.reject(new TypeError('Failed to fetch'));
           return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }));
         };
       },
@@ -123,6 +124,18 @@ test('a kept list says how old it is after a failed refresh', async ({ page }) =
   await expect(box.locator('.st-error').first()).toHaveText('Slack refresh failed; last update 12m ago');
   await expect(box.locator('.st-error').nth(1)).toHaveText('Could not reach Slack.');
   await expect(box.locator('.sl-row')).toHaveCount(1);
+});
+
+test('the phone drops the message text once its last answer is over an hour old', async ({ page }) => {
+  await page.clock.install();
+  const box = await show(page, { options: { text: true }, answer: { enabled: true, snapshot: SNAPSHOT({ count: 1,
+    items: [{ kind: 'dm', sender: 'Ada', conversation: 'Ada', at: at(2), text: 'private text' }] }) } });
+  await expect(box.locator('.sl-text')).toHaveText('private text');
+  await page.evaluate(() => { window.slackFails = true; });
+  await page.clock.fastForward(61 * 60_000);
+  await expect(box.locator('.st-error')).toContainText('Slack refresh failed');
+  await expect(box.locator('.sl-row')).toHaveCount(1); // the kept list stays, without its text
+  await expect(box.locator('.sl-text')).toHaveCount(0);
 });
 
 test('the Slack widget in Arabic, small', async ({ page }) => {

@@ -25,11 +25,13 @@ W.slack = {
       const s = data.snapshot || {};
       // no list yet: connecting, or the error that keeps it from loading (no token, a token Slack refused)
       if (!s.updated) { box.replaceChildren(title, h('div', 'empty', s.error || t('panel.connecting'))); return; }
+      // the agent's own cap: a list over an hour old (kept here while the agent cannot be reached) shows no text
+      const fresh = Date.now() - s.updated <= 3_600_000;
       const rows = (s.items || []).map((m) => {
         const line = h('span', 'sl-line', h('b', null, m.sender), m.conversation !== m.sender ? h('span', 'sl-where', m.conversation) : null);
         // no text line without this widget's own option (or once a kept list is an hour old): the sender, the conversation
         // and the time
-        const text = o.text === true && m.text ? h('small', 'sl-text', m.text) : null;
+        const text = o.text === true && m.text && fresh ? h('small', 'sl-text', m.text) : null;
         line.dir = 'auto'; // people write in their own language, whatever the panel's
         if (text) text.dir = 'auto';
         return h('div', 'sl-row', h('span', 'sl-kind', m.kind === 'dm' ? '✉' : '@'), h('span', 'sl-info', line, text),
