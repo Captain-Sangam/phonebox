@@ -32,7 +32,8 @@ internal sealed class SlackErrorException(string message, string? code = null, b
 /// Reads the user's unread Slack mentions and direct messages with the user token of their own Slack app, while Slack is
 /// on and an enabled page has a Slack widget. Each minute: two searches, at most 10 name lookups and 20 read marks.
 /// Everything stays in memory; the phone reads the last snapshot through /api/slack, with the text only when a widget's
-/// "Show message text" is on.
+/// "Show message text" is on. With a widget's toast option on, each new unread item also sends a toast to the phones, with
+/// names only.
 /// </summary>
 public sealed class SlackMonitor : BackgroundService
 {
@@ -73,6 +74,7 @@ public sealed class SlackMonitor : BackgroundService
     private sealed record Published(SlackSnapshot Value, string? Token);
 
     private readonly ConfigStore _config;
+    private readonly PushStore _push;
     private readonly ILogger<SlackMonitor> _log;
     private readonly HttpClient _http;
     private readonly TimeProvider _time;
@@ -90,13 +92,16 @@ public sealed class SlackMonitor : BackgroundService
     private readonly Dictionary<string, DateTimeOffset> _checked = new(StringComparer.Ordinal);
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
     private int _failures;
+    private decimal? _toastBaseline; // when the toasts started: the first successful poll with the option on
+    private readonly HashSet<string> _toasted = new(StringComparer.Ordinal); // items present then, or toasted since
 
-    public SlackMonitor(ConfigStore config, ILogger<SlackMonitor> log)
-        : this(config, log, CreateHandler(), TimeProvider.System) { }
+    public SlackMonitor(ConfigStore config, PushStore push, ILogger<SlackMonitor> log)
+        : this(config, push, log, CreateHandler(), TimeProvider.System) { }
 
-    internal SlackMonitor(ConfigStore config, ILogger<SlackMonitor> log, HttpMessageHandler handler, TimeProvider time)
+    internal SlackMonitor(ConfigStore config, PushStore push, ILogger<SlackMonitor> log, HttpMessageHandler handler, TimeProvider time)
     {
         _config = config;
+        _push = push;
         _log = log;
         _time = time;
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 2 * 1024 * 1024 };
@@ -112,6 +117,9 @@ public sealed class SlackMonitor : BackgroundService
     /// <summary>An enabled Slack widget has "Show message text" on (off by default).</summary>
     internal static bool TextWanted(AgentConfig cfg) =>
         cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == "slack" && w.Bool("text") == true);
+
+    internal static bool ToastWanted(AgentConfig cfg) =>
+        cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == "slack" && w.Bool("toast") == true);
 
     private static string TokenOf(AgentConfig cfg) => cfg.Slack.Token?.Trim() ?? "";
 
@@ -169,6 +177,12 @@ public sealed class SlackMonitor : BackgroundService
             _published = new(Empty("The Slack token must be a user token that starts with xoxp-. See docs/SLACK.md."), token);
             return;
         }
+        if (!ToastWanted(cfg))
+        {
+            // seen off at any turn, not only after a poll: turning it on again then starts a new baseline
+            _toastBaseline = null;
+            _toasted.Clear();
+        }
         if (_rejected || _time.GetUtcNow() < _nextPoll) return;
         try
         {
@@ -209,6 +223,8 @@ public sealed class SlackMonitor : BackgroundService
         _checked.Clear();
         _nextPoll = DateTimeOffset.MinValue;
         _failures = 0;
+        _toastBaseline = null;
+        _toasted.Clear();
         _published = new(Empty(null), token);
     }
 
@@ -265,7 +281,7 @@ public sealed class SlackMonitor : BackgroundService
         // waits its 10 minutes. A thread with no mark also needs its conversation's mark (see Unread).
         // A mark whose conversation or thread has an item first found after its last check goes before all the others. Such
         // an item waits until its mark is fetched (see Unread), so a new message you already read elsewhere is never
-        // listed on a stale mark; it usually shows by the next poll.
+        // listed or toasted on a stale mark; it usually shows by the next poll.
         var due = _items.Values.SelectMany(MarksOf, (i, key) => (i, key)).GroupBy(p => p.key, p => p.i)
             .Select(g =>
             {
@@ -321,6 +337,40 @@ public sealed class SlackMonitor : BackgroundService
         if (!IsActive(token)) return;
         _published = new(new(true, null, now.ToUnixTimeMilliseconds(), unread.Count, capped,
             unread.Take(MaxPhoneItems).Select(Project).ToArray()), token);
+        Toast(unread, now);
+    }
+
+    /// <summary>
+    /// One toast for each unread item that is newer than the baseline and not toasted yet. Only items whose Unread is true
+    /// count, so an item still waiting for its read mark causes none until the mark says it is unread. The baseline is the
+    /// first successful poll after a start, a token change or turning the option on; the items found then never cause one,
+    /// nor does an older item found later. A restart can miss a toast but never repeats one. The toast names the sender and
+    /// the conversation, never the text, whatever "Show message text" says: the phone keeps its last toasts. The phone
+    /// shows one toast at a time, so a poll sends one at most: two or more new items make a summary titled with their
+    /// number ("Slack (5)") that names up to two senders and the number of the other senders ("Ann, Bob +1").
+    /// </summary>
+    private void Toast(List<Item> unread, DateTimeOffset now)
+    {
+        if (!ToastWanted(_config.Get())) return; // Tick resets the baseline while the option is off
+        if (_toastBaseline is not { } baseline)
+        {
+            _toastBaseline = now.ToUnixTimeMilliseconds() / 1000m;
+            _toasted.UnionWith(_items.Keys);
+            return;
+        }
+        _toasted.RemoveWhere(id => !_items.ContainsKey(id));
+        var fresh = unread.Where(i => i.Ts > baseline && !_toasted.Contains(i.Id)).OrderBy(i => i.Ts).Select(Project).ToList();
+        _toasted.UnionWith(unread.Where(i => i.Ts > baseline).Select(i => i.Id)); // the summarised ones too
+        void Notify(string title, string text) => _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text }));
+        if (fresh.Count == 0) return;
+        if (fresh.Count == 1)
+        {
+            var m = fresh[0];
+            Notify("Slack", m.Conversation == m.Sender ? m.Sender : $"{m.Sender} · {m.Conversation}");
+            return;
+        }
+        var senders = fresh.Select(m => m.Sender).Distinct().ToList();
+        Notify($"Slack ({fresh.Count})", string.Join(", ", senders.Take(2)) + (senders.Count > 2 ? $" +{senders.Count - 2}" : ""));
     }
 
     /// <summary>

@@ -14,17 +14,23 @@ public sealed class SlackMonitorTests : IDisposable
     private readonly FakeTime _time = new(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
     private readonly FakeSlack _slack = new();
     private readonly ListLogger<SlackMonitor> _log = new();
+    private readonly PushStore _push;
 
-    public SlackMonitorTests() => Directory.CreateDirectory(_dir);
+    public SlackMonitorTests()
+    {
+        Directory.CreateDirectory(_dir);
+        _push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "data.json"));
+    }
 
     public void Dispose()
     {
+        _push.Dispose();
         try { Directory.Delete(_dir, true); } catch { }
     }
 
     // ---------------------------------------------------------------- set-up
 
-    private static string Json(bool enabled = true, string? token = Token, bool widget = true, bool pageEnabled = true, bool text = true) =>
+    private static string Json(bool enabled = true, string? token = Token, bool widget = true, bool pageEnabled = true, bool text = true, bool toast = false) =>
         JsonSerializer.Serialize(new
         {
             slack = new { enabled, token },
@@ -32,7 +38,7 @@ public sealed class SlackMonitorTests : IDisposable
             pages = new[]
             {
                 new { id = "home", title = "Home", enabled = true, widgets = Array.Empty<object>() },
-                new { id = "p", title = "P", enabled = pageEnabled, widgets = widget ? new object[] { new { id = "s", type = "slack", x = 0, y = 0, w = 4, h = 4, options = new { text } } } : [] },
+                new { id = "p", title = "P", enabled = pageEnabled, widgets = widget ? new object[] { new { id = "s", type = "slack", x = 0, y = 0, w = 4, h = 4, options = new { text, toast } } } : [] },
             },
         });
 
@@ -41,7 +47,7 @@ public sealed class SlackMonitorTests : IDisposable
         var path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".json");
         File.WriteAllText(path, json);
         var store = new ConfigStore(path);
-        return (store, new SlackMonitor(store, _log, _slack, _time));
+        return (store, new SlackMonitor(store, _push, _log, _slack, _time));
     }
 
     private string Ts(int minutesAgo, int n = 0) => $"{_time.Now.AddMinutes(-minutesAgo).ToUnixTimeSeconds()}.{n:000000}";
@@ -214,15 +220,18 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
-    public async Task AMentionInAChannelWithoutAReadMarkIsNotShown()
+    public async Task AMentionInAChannelWithoutAReadMarkIsNotShownOrToasted()
     {
-        var (_, monitor) = Start(Json());
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the toast baseline
+        _time.Now += TimeSpan.FromMinutes(1);
         _slack.Mentions.Add(Match("C1", Ts(0), text: "<@UME> hello"));
         _slack.ConversationMarks["C1"] = null; // a channel you have not joined: conversations.info gives no last_read
         await monitor.Tick(CancellationToken.None);
         Assert.Contains(_slack.Calls, c => c.Method == "conversations.info");
         Assert.Equal(0, monitor.Snapshot(true).Count);
         Assert.Empty(monitor.Snapshot(true).Items);
+        Assert.Empty(Toasts());
     }
 
     [Fact]
@@ -537,11 +546,13 @@ public sealed class SlackMonitorTests : IDisposable
         Assert.Equal(expected, SlackMonitor.Plain(text, _ => null));
 
     [Fact]
-    public async Task NoUserOrChannelIdReachesThePhoneWhenNamesAreUnknown()
+    public async Task NoUserOrChannelIdReachesThePhoneOrAToastWhenNamesAreUnknown()
     {
         // no names known: users.info answers user_not_found, the handle is empty, the channel has no name
         _slack.ConversationMarks["D0AAA1"] = _slack.ConversationMarks["C0BBB1"] = _slack.ConversationMarks["G0CCC1"] = "1.000000";
-        var (_, monitor) = Start(Json());
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the toast baseline
+        _time.Now += TimeSpan.FromMinutes(1);
         _slack.Direct.Add(Match("D0AAA1", Ts(0), user: "U0ANN", im: true, username: "", text: "hi <@U0ZED>"));
         _slack.Mentions.Add(Match("C0BBB1", Ts(0, 1), user: "W0BOB", unnamed: true, username: "", text: "<@UME> see <#C0DDD9> and <#G0EEE7>"));
         _slack.Direct.Add(Match("G0CCC1", Ts(0, 2), user: "U0CAT", mpim: true, name: "mpdm-cat--me-1", username: ""));
@@ -549,7 +560,9 @@ public sealed class SlackMonitorTests : IDisposable
 
         var s = monitor.Snapshot(true);
         Assert.Equal(3, s.Count);
-        var shown = JsonSerializer.Serialize(s, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var shown = JsonSerializer.Serialize(s, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+            + string.Join("\n", Toasts().Select(t => t.GetRawText()));
+        Assert.Single(Toasts()); // three new items: one summary toast
         Assert.DoesNotMatch(@"\b[UWCGD][A-Z0-9]{2,}\b", shown);
         var dm = s.Items.Single(i => i.Text!.StartsWith("hi"));
         Assert.Equal(("…", "…", "hi @…"), (dm.Sender, dm.Conversation, dm.Text));
@@ -564,21 +577,29 @@ public sealed class SlackMonitorTests : IDisposable
         _slack.People["UANN"] = "Ann\nB\u202E" + new string('x', 100);
         _slack.People["UEMO"] = new string('a', 59) + "😀" + new string('b', 10); // the emoji sits on the cut
         _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = _slack.ConversationMarks["C1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the toast baseline
+        _time.Now += TimeSpan.FromMinutes(1);
         _slack.Direct.Add(Match("D1", Ts(0), user: "UANN", im: true));
-        _slack.Direct.Add(Match("D2", Ts(0, 1), user: "UEMO", im: true));
-        _slack.Mentions.Add(Match("C1", Ts(0, 2), user: "UNEW", username: "new\r\nhandle" + new string('h', 80), name: "general\tchat" + new string('c', 80)));
-        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D2", Ts(0), user: "UEMO", im: true));
+        _slack.Mentions.Add(Match("C1", Ts(0, 1), user: "UNEW", username: "new\r\nhandle" + new string('h', 80), name: "general\tchat" + new string('c', 80)));
         await monitor.Tick(CancellationToken.None);
 
-        var items = monitor.Snapshot(true).Items;
-        Assert.Equal(3, items.Count);
-        Assert.All(items.SelectMany(i => new[] { i.Sender, i.Conversation }), n =>
+        // every name on its own: the snapshot's, the first toast's (one item), and the two in the summary toast
+        var summary = Toasts()[1].GetProperty("text").GetString()!;
+        Assert.DoesNotMatch(@"[\r\n\t]", summary);
+        var names = monitor.Snapshot(true).Items.SelectMany(i => new[] { i.Sender, i.Conversation })
+            .Append(Toasts()[0].GetProperty("text").GetString()!).Concat(summary.Split(", ")).ToList();
+        Assert.All(names, n =>
         {
             Assert.DoesNotMatch(@"[\r\n\t]", n);
             Assert.True(n.Length <= SlackMonitor.MaxName + 1, n); // "#" and a cut name
             Assert.False(char.IsHighSurrogate(n[^1]), n);
         });
-        Assert.StartsWith("Ann B\u202Exxx", items.Single(i => i.Sender.StartsWith('A')).Sender);
+        Assert.StartsWith("Ann B\u202Exxx", Toasts()[0].GetProperty("text").GetString());
+        var items = monitor.Snapshot(true).Items;
         Assert.Equal(new string('a', 59), items.Single(i => i.Sender.StartsWith('a')).Sender);
         Assert.StartsWith("new handlehhh", items.Single(i => i.Kind == "mention").Sender);
         Assert.StartsWith("#general chatccc", items.Single(i => i.Kind == "mention").Conversation);
@@ -993,10 +1014,212 @@ public sealed class SlackMonitorTests : IDisposable
     public void RedactRemovesTheTokenFromText() =>
         Assert.Equal("bad [redacted]", SlackMonitor.Redact("bad " + Token, Token));
 
+    // ---------------------------------------------------------------- toasts
+
+    private List<JsonElement> Toasts() => _push.Since(0).Where(e => e.Kind == "notify").Select(e => e.Data!.Value).ToList();
+
+    /// <summary>A toast's fields: only a title and a text.</summary>
+    private static string Shown(JsonElement toast) =>
+        string.Join(" | ", toast.EnumerateObject().Select(p => p.Name + "=" + p.Value.GetString()));
+
     private async Task Poll(SlackMonitor monitor)
     {
         _time.Now += TimeSpan.FromMinutes(1);
         await monitor.Tick(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task EachNewItemAfterTheBaselineToastsOnceWithNamesOnly()
+    {
+        _slack.People["UANN"] = "Ann";
+        _slack.People["UBOB"] = "Bob";
+        _slack.Direct.Add(Match("D1", Ts(5), im: true, text: "there before"));
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = _slack.ConversationMarks["C1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D2", Ts(0), user: "UBOB", im: true, text: "secret words"));
+        await monitor.Tick(CancellationToken.None);
+        var toast = Assert.Single(Toasts());
+        Assert.Equal("title=Slack | text=Bob", Shown(toast)); // a direct message: the sender is the conversation
+
+        await Poll(monitor);
+        Assert.Single(Toasts()); // only once
+
+        _slack.Mentions.Add(Match("C1", Ts(0), user: "UBOB", text: "<@UME> more secret words"));
+        await Poll(monitor);
+        Assert.Equal(2, Toasts().Count);
+        Assert.Equal("title=Slack | text=Bob · #general", Shown(Toasts()[1]));
+        Assert.All(Toasts(), t => Assert.DoesNotContain("secret", Shown(t)));
+    }
+
+    [Fact]
+    public async Task AnOlderItemFoundAfterTheBaselineCausesNoToast()
+    {
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline, with nothing unread
+        _slack.Direct.Add(Match("D1", Ts(30), im: true)); // sent before the baseline, found only now
+        _slack.ConversationMarks["D1"] = "1.000000";
+        await Poll(monitor);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task AnItemWaitingForItsReadMarkAtTheBaselineCausesNoToastLater()
+    {
+        for (var i = 0; i < 25; i++) _slack.Direct.Add(Match("D" + i, Ts(1), im: true));
+        for (var i = 0; i < 25; i++) _slack.ConversationMarks["D" + i] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // 20 marks: 5 items still wait
+        Assert.True(monitor.Snapshot(true).Count < 25);
+        await Poll(monitor);
+        Assert.Equal(25, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task NoToastAfterATokenChangeTurningTheOptionOnOrARestart()
+    {
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = _slack.ConversationMarks["D3"] = "1.000000";
+        var (store, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None);
+
+        // a token change: the new token's first poll is a new baseline
+        Assert.Null(store.Save(Json(token: "xoxp-new-token-2", toast: true)));
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D1", Ts(0), im: true));
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+
+        // the option off, a new item, then on: the first poll with it on is a new baseline
+        Assert.Null(store.Save(Json(token: "xoxp-new-token-2")));
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D2", Ts(0), im: true));
+        await monitor.Tick(CancellationToken.None);
+        Assert.Null(store.Save(Json(token: "xoxp-new-token-2", toast: true)));
+        await Poll(monitor);
+        Assert.Empty(Toasts());
+
+        // a restart: a new monitor starts with a new baseline, so nothing is toasted twice
+        var restarted = new SlackMonitor(store, _push, _log, _slack, _time);
+        _slack.Direct.Add(Match("D3", Ts(0), im: true));
+        await restarted.Tick(CancellationToken.None);
+        Assert.Equal(3, restarted.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+
+        // after the baseline, a new item toasts again
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D3", Ts(0, 1), im: true));
+        await restarted.Tick(CancellationToken.None);
+        Assert.Single(Toasts());
+    }
+
+    [Theory]
+    [InlineData(new[] { 0 }, "title=Slack | text=Ann")]                  // one new item: its own toast
+    [InlineData(new[] { 0, 1 }, "title=Slack (2) | text=Ann, Bob")]      // two or more: one summary
+    [InlineData(new[] { 0, 1, 2, 0, 1 }, "title=Slack (5) | text=Ann, Bob +1")]
+    [InlineData(new[] { 0, 0 }, "title=Slack (2) | text=Ann")]
+    public async Task OneToastAPoll(int[] from, string expected)
+    {
+        var senders = new[] { ("UANN", "Ann"), ("UBOB", "Bob"), ("UCAT", "Cat") };
+        foreach (var (id, name) in senders) _slack.People[id] = name;
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _time.Now += TimeSpan.FromMinutes(1);
+        for (var i = 0; i < from.Length; i++)
+        {
+            _slack.Direct.Add(Match("D" + from[i], Ts(0, i + 1), user: senders[from[i]].Item1, im: true, text: "secret " + i));
+            _slack.ConversationMarks["D" + from[i]] = "1.000000";
+        }
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal(from.Length, monitor.Snapshot(true).Count);
+        Assert.Equal([expected], Toasts().Select(Shown));
+
+        await Poll(monitor);
+        Assert.Equal([expected], Toasts().Select(Shown)); // none again for the items of that poll
+    }
+
+    [Fact]
+    public async Task TurningTheToastOptionOffAndOnBetweenTwoPollsStartsANewBaseline()
+    {
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (store, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        Assert.Null(store.Save(Json(toast: false)));
+        _time.Now += TimeSpan.FromSeconds(20);
+        await monitor.Tick(CancellationToken.None); // no poll due: the option is seen off all the same
+        _time.Now += TimeSpan.FromSeconds(10);
+        _slack.Direct.Add(Match("D1", Ts(0), im: true)); // arrives while the option is off
+        Assert.Null(store.Save(Json(toast: true)));
+        _time.Now += TimeSpan.FromSeconds(31);
+        await monitor.Tick(CancellationToken.None); // the next poll: a new baseline
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task ToastsAreOffByDefault()
+    {
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D1", Ts(0), im: true));
+        _slack.ConversationMarks["D1"] = "1.000000";
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task AToastNeverCarriesTheTextEvenWithShowMessageTextOn()
+    {
+        _slack.People["UBOB"] = "Bob";
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (_, monitor) = Start(Json(text: true, toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _time.Now += TimeSpan.FromMinutes(1);
+        _slack.Direct.Add(Match("D1", Ts(0), user: "UBOB", im: true, text: "secret words"));
+        await monitor.Tick(CancellationToken.None);
+        Assert.Equal("secret words", Assert.Single(monitor.Snapshot(true).Items).Text);
+        Assert.Equal(["title=Slack | text=Bob"], Toasts().Select(Shown));
+    }
+
+    [Fact]
+    public async Task AnItemWaitingForItsReadMarkIsNotToasted()
+    {
+        // 21 conversations with a read message each; after two polls every mark is known
+        for (var i = 0; i < 21; i++)
+        {
+            _slack.Direct.Add(Match("D" + i, Ts(100 + i), im: true));
+            _slack.ConversationMarks["D" + i] = Ts(90);
+        }
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        await Poll(monitor);
+
+        // a new message in each, all read in Slack: one conversation's mark is not fetched in this poll, and its old mark
+        // would call the message unread
+        for (var i = 0; i < 21; i++)
+        {
+            _slack.Direct.Add(Match("D" + i, Ts(0, 1), im: true, text: "read already"));
+            _slack.ConversationMarks["D" + i] = Ts(0, 2);
+        }
+        _slack.Calls.Clear();
+        await Poll(monitor);
+        Assert.Equal(20, _slack.Calls.Count(c => c.Method == "conversations.info"));
+        Assert.Empty(Toasts());
+        await Poll(monitor); // its mark: read
+        Assert.Empty(Toasts());
+
+        // a message that is unread: toasted once its mark is fetched
+        _slack.Direct.Add(Match("D0", Ts(0, 3), im: true));
+        await Poll(monitor);
+        Assert.Single(Toasts());
     }
 
     // ---------------------------------------------------------------- fakes
