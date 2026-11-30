@@ -529,6 +529,13 @@ public sealed class SlackMonitorTests : IDisposable
     public void ALinkWithoutALabelShowsOnlyItsHost(string text, string expected) =>
         Assert.Equal(expected, SlackMonitor.Plain(text, _ => null));
 
+    [Theory]
+    [InlineData("<http://example.com/secret/path|example.com/secret/path>", "example.com")]
+    [InlineData("<https://team.slack.com/archives/C123/p1700000000000100|https://team.slack.com/archives/C123/p1700000000000100>", "team.slack.com")]
+    [InlineData("<https://x.y/secret|the spec>", "the spec")]
+    public void ALinkLabelThatIsAUrlShowsOnlyItsHost(string text, string expected) =>
+        Assert.Equal(expected, SlackMonitor.Plain(text, _ => null));
+
     [Fact]
     public async Task NoUserOrChannelIdReachesThePhoneWhenNamesAreUnknown()
     {

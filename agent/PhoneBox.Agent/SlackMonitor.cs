@@ -449,10 +449,13 @@ public sealed class SlackMonitor : BackgroundService
     private static readonly Regex Token = new(@"<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>]*)>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex MentionedUser = new(@"<@([UW][A-Z0-9]+)", RegexOptions.CultureInvariant);
     private static readonly Regex Spaces = new(@"[\s\p{Cc}]+", RegexOptions.CultureInvariant);
+    /// <summary>A label that is itself a URL (it has a scheme) or a host followed by a path, query or fragment.</summary>
+    private static readonly Regex UrlLabel = new(@"^\s*(?:[a-z][a-z0-9+.-]*:\S+|[^\s/?#]+\.[^\s/?#]+[/?#]\S*)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>
     /// Slack's markup as one line of plain text, at most 140 characters: &lt;@U1|ann&gt; is @ann, &lt;url|label&gt; is the label.
-    /// A link without a label is its host (http and https) or "[link]", never its path. A person or channel without a known
+    /// A link without a label, or with a label that is itself a URL, is its host (http and https) or "[link]", never its path;
+    /// a label of words stays as written. A person or channel without a known
     /// name is "@…" or "#…", never its id.
     /// Only &lt;@…&gt;, &lt;#…&gt;, &lt;!…&gt; and &lt;scheme:…&gt; are tokens; entities are decoded last, so the result is text, never markup.
     /// </summary>
@@ -470,7 +473,7 @@ public sealed class SlackMonitor : BackgroundService
                 '@' => "@" + (label.Length > 0 ? label : nameOf(id) ?? "…"),
                 '#' => "#" + (label.Length > 0 ? label : "…"),
                 '!' => label.Length > 0 ? label : "@" + id.Split('^')[0],
-                _ => label.Length > 0 ? label
+                _ => label.Length > 0 && !UrlLabel.IsMatch(label) ? label
                     : Uri.TryCreate(target, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
                         ? uri.Host : "[link]",
             };
