@@ -136,7 +136,9 @@ turn Slack or the widget off and on again.
 
 What reaches the phone, through the agent's `/api/slack`: the number of unread items, and for each of the newest 50 the
 kind (mention or direct message), the sender's name, the conversation's name and the time. With **Show message text**
-on, also at most 140 characters of plain text. No ids, permalinks, pictures or files. The phone keeps the last answer in
+on, also at most 140 characters of plain text, as written: a link without a label shows only as its host (or `[link]`),
+but a link's label and the text itself stay as written, so they can contain a link or an id that someone typed. No ids,
+permalinks, pictures or files are sent as fields of their own. The phone keeps the last answer in
 memory while the widget shows it, and writes nothing: the widget asks the agent again every 15 seconds, and the answer
 is never cached.
 
