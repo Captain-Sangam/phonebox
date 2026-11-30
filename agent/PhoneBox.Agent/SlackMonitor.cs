@@ -48,7 +48,6 @@ public sealed class SlackMonitor : BackgroundService
     internal const int MaxText = 140;
     internal const int MaxName = 60;
     private static readonly TimeSpan PollEvery = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan RetryEvery = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan MarkGrace = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromHours(1);
     /// <summary>A list older than this (the polls keep failing) reaches the phone without its text.</summary>
@@ -93,7 +92,7 @@ public sealed class SlackMonitor : BackgroundService
     private readonly HashSet<string> _noMark = new(StringComparer.Ordinal); // fetched, and Slack has no read mark
     private readonly Dictionary<string, DateTimeOffset> _checked = new(StringComparer.Ordinal);
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
-    private int _rateLimitFailures;
+    private int _failures;
 
     public SlackMonitor(ConfigStore config, ILogger<SlackMonitor> log)
         : this(config, log, CreateHandler(), TimeProvider.System) { }
@@ -174,7 +173,7 @@ public sealed class SlackMonitor : BackgroundService
         try
         {
             await Poll(token, ct);
-            _rateLimitFailures = 0;
+            _failures = 0;
             _nextPoll = _time.GetUtcNow() + PollEvery;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -188,16 +187,8 @@ public sealed class SlackMonitor : BackgroundService
                 Reset(token); // clears the list, so private text leaves the phone
                 _rejected = true;
             }
-            if (ex is SlackErrorException { RateLimited: true } limited)
-            {
-                _rateLimitFailures++;
-                _nextPoll = end + RateLimitWait(_rateLimitFailures, limited.RetryAfter);
-            }
-            else
-            {
-                _rateLimitFailures = 0;
-                _nextPoll = end + RetryEvery;
-            }
+            _failures++;
+            _nextPoll = end + RateLimitWait(_failures, (ex as SlackErrorException)?.RetryAfter);
             var previous = _published;
             var kept = previous.Token == token ? previous.Value : Empty(null);
             _published = new(kept with { Connected = false, Error = message }, token);
@@ -217,7 +208,7 @@ public sealed class SlackMonitor : BackgroundService
         _noMark.Clear();
         _checked.Clear();
         _nextPoll = DateTimeOffset.MinValue;
-        _rateLimitFailures = 0;
+        _failures = 0;
         _published = new(Empty(null), token);
     }
 
@@ -433,7 +424,7 @@ public sealed class SlackMonitor : BackgroundService
     private static TimeSpan? RetryAfter(RetryConditionHeaderValue? value, DateTimeOffset now) =>
         value?.Delta ?? (value?.Date is { } date ? date - now : null);
 
-    /// <summary>After a 429: the longer of the back-off (1, 2, 4, 8, 15 minutes) and Slack's Retry-After, at most an hour.</summary>
+    /// <summary>After a failure: the longer of the back-off (1, 2, 4, 8, 15 minutes) and Slack's Retry-After, at most an hour.</summary>
     internal static TimeSpan RateLimitWait(int failures, TimeSpan? retryAfter)
     {
         var backoff = SteamMonitor.RateLimitDelay(failures, null);

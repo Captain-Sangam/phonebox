@@ -696,10 +696,10 @@ public sealed class SlackMonitorTests : IDisposable
 
         _slack.Override = null;
         _slack.Calls.Clear();
-        _time.Now += TimeSpan.FromSeconds(119);
+        _time.Now += TimeSpan.FromSeconds(59);
         await monitor.Tick(CancellationToken.None);
         Assert.Empty(_slack.Calls);
-        _time.Now += TimeSpan.FromSeconds(2); // tried again after 2 minutes
+        _time.Now += TimeSpan.FromSeconds(2); // tried again after a minute
         await monitor.Tick(CancellationToken.None);
         Assert.True(monitor.Snapshot(true).Connected);
     }
@@ -745,7 +745,7 @@ public sealed class SlackMonitorTests : IDisposable
         var (_, monitor) = Start(Json(text: true));
         await monitor.Tick(CancellationToken.None);
         _slack.Override = m => m == "search.messages" ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : null;
-        for (var i = 0; i < 30; i++) // an hour of failed polls, one each 2 minutes
+        for (var i = 0; i < 30; i++) // an hour of failed polls, further and further apart
         {
             _time.Now += TimeSpan.FromMinutes(2);
             await monitor.Tick(CancellationToken.None);
@@ -760,9 +760,53 @@ public sealed class SlackMonitorTests : IDisposable
         Assert.Equal("dm", stale.Kind);
 
         _slack.Override = null;
-        _time.Now += TimeSpan.FromMinutes(2);
+        _time.Now += TimeSpan.FromMinutes(15); // the longest wait after a failure: a poll is due
         await monitor.Tick(CancellationToken.None);
         Assert.Equal("private text", Assert.Single(monitor.Snapshot(true).Items).Text);
+    }
+
+    [Theory]
+    [InlineData("auth.test")]
+    [InlineData("search.messages")]
+    public async Task EveryFailureBacksOffUpToFifteenMinutes(string method)
+    {
+        // an HTTP error, a Slack error and a rate limit in turn: one count for all of them
+        var n = 0;
+        _slack.Override = m => m != method ? null : (n++ % 3) switch
+        {
+            0 => new HttpResponseMessage(HttpStatusCode.InternalServerError),
+            1 => FakeSlack.Respond(FakeSlack.Error("internal_error")),
+            _ => FakeSlack.Respond(FakeSlack.Error("ratelimited")),
+        };
+        var (_, monitor) = Start(Json());
+        await monitor.Tick(CancellationToken.None);
+        foreach (var minutes in new[] { 1, 2, 4, 8, 15, 15 })
+        {
+            Assert.False(monitor.Snapshot(true).Connected);
+            _slack.Calls.Clear();
+            _time.Now += TimeSpan.FromSeconds(minutes * 60 - 1);
+            await monitor.Tick(CancellationToken.None);
+            Assert.Empty(_slack.Calls);
+            _time.Now += TimeSpan.FromSeconds(1);
+            await monitor.Tick(CancellationToken.None);
+            Assert.NotEmpty(_slack.Calls);
+        }
+
+        // a success starts the wait over at 1 minute
+        _slack.Override = null;
+        _time.Now += TimeSpan.FromMinutes(15);
+        await monitor.Tick(CancellationToken.None);
+        Assert.True(monitor.Snapshot(true).Connected);
+        _slack.Override = m => m == "search.messages" ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : null;
+        await Poll(monitor);
+        Assert.False(monitor.Snapshot(true).Connected);
+        _slack.Calls.Clear();
+        _time.Now += TimeSpan.FromSeconds(59);
+        await monitor.Tick(CancellationToken.None);
+        Assert.Empty(_slack.Calls);
+        _time.Now += TimeSpan.FromSeconds(1);
+        await monitor.Tick(CancellationToken.None);
+        Assert.NotEmpty(_slack.Calls);
     }
 
 
@@ -853,7 +897,7 @@ public sealed class SlackMonitorTests : IDisposable
             Assert.Equal(good.Items, s.Items);
             Assert.Equal(good.Updated, s.Updated);
         }
-        // a transient error waits 2 minutes (a rate limit at least 1)
+        // any failure waits at least a minute
         _slack.Calls.Clear();
         _time.Now += TimeSpan.FromSeconds(50);
         await monitor.Tick(CancellationToken.None);
