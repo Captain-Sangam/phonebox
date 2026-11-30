@@ -1181,16 +1181,47 @@ public sealed class SlackMonitorTests : IDisposable
     [Fact]
     public async Task TheBaselineIsInSlacksTimeWhenTheComputersClockRunsFast()
     {
-        // the computer's clock is an hour ahead of Slack's
+        _slack.Date = _time.Now.AddHours(-1); // the computer's clock is an hour ahead of Slack's
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline, with nothing found
+        _slack.Direct.Add(Match("D1", Ts(59), im: true)); // sent after the baseline in Slack's time
+        await Poll(monitor);
+        Assert.Single(Toasts());
+        await Poll(monitor);
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
+    public async Task AnItemSentJustBeforeTheBaselineAndFoundLaterCausesNoToast()
+    {
+        _slack.Date = _time.Now;
         _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = "1.000000";
-        _slack.Direct.Add(Match("D1", Ts(60), im: true));
+        _slack.Direct.Add(Match("D1", Ts(60), im: true)); // the newest item found at the baseline is an hour old
         var (_, monitor) = Start(Json(toast: true));
         await monitor.Tick(CancellationToken.None); // the baseline
-        _slack.Direct.Add(Match("D2", Ts(59), im: true)); // sent after the baseline in Slack's time
+        _slack.Direct.Add(Match("D2", Ts(1), im: true)); // sent a minute before the baseline, found only now (an index delay)
         await Poll(monitor);
-        Assert.Single(Toasts());
         await Poll(monitor);
-        Assert.Single(Toasts());
+        Assert.Equal(2, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task AnItemSentAfterTheBaselineToastsAndOneSentJustBeforeDoesNot()
+    {
+        _slack.People["UANN"] = "Ann";
+        _slack.People["UBOB"] = "Bob";
+        _slack.Date = _time.Now;
+        _slack.ConversationMarks["D1"] = _slack.ConversationMarks["D2"] = _slack.ConversationMarks["D3"] = "1.000000";
+        _slack.Direct.Add(Match("D1", Ts(60), im: true)); // the newest item found at the baseline is an hour old
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _slack.Direct.Add(Match("D2", Ts(1), im: true)); // before the baseline, found only now
+        _slack.Direct.Add(Match("D3", Ts(0, 1), user: "UBOB", im: true)); // after the baseline: genuinely new
+        await Poll(monitor);
+        Assert.Equal(3, monitor.Snapshot(true).Count);
+        Assert.Equal(["title=Slack | text=Bob"], Toasts().Select(Shown));
     }
 
     [Fact]
@@ -1293,6 +1324,8 @@ public sealed class SlackMonitorTests : IDisposable
         public Action<string>? OnCall;
         /// <summary>auth.test's X-OAuth-Scopes header; none when null.</summary>
         public string? Scopes;
+        /// <summary>Slack's clock: the Date header of each answer; none when null.</summary>
+        public DateTimeOffset? Date;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -1322,6 +1355,7 @@ public sealed class SlackMonitorTests : IDisposable
                 _ => Error("unknown_method"),
             };
             var response = Respond(body);
+            response.Headers.Date = Date;
             if (method == "auth.test" && Scopes is not null) response.Headers.Add("X-OAuth-Scopes", Scopes);
             return Task.FromResult(response);
         }

@@ -94,6 +94,7 @@ public sealed class SlackMonitor : BackgroundService
     private int _failures;
     private decimal? _toastBaseline; // when the toasts started: the first successful poll with the option on
     private readonly HashSet<string> _toasted = new(StringComparer.Ordinal); // items present then, or toasted since
+    private DateTimeOffset? _slackNow; // the Date of Slack's last successful answer
 
     public SlackMonitor(ConfigStore config, PushStore push, ILogger<SlackMonitor> log)
         : this(config, push, log, CreateHandler(), TimeProvider.System) { }
@@ -348,7 +349,7 @@ public sealed class SlackMonitor : BackgroundService
     /// the conversation, never the text, whatever "Show message text" says: the phone keeps its last toasts. The phone
     /// shows one toast at a time, so a poll sends one at most: two or more new items make a summary titled with their
     /// number ("Slack (5)") that names up to two senders and the number of the other senders ("Ann, Bob +1").
-    /// The baseline is in Slack's time: the newest item found then, or the computer's clock when none is found.
+    /// The baseline is Slack's time at that poll (the Date of its last answer), or the computer's clock when Slack sent none.
     /// </summary>
     private void Toast(List<Item> unread, DateTimeOffset now)
     {
@@ -362,7 +363,7 @@ public sealed class SlackMonitor : BackgroundService
         if (_toastBaseline is not { } baseline)
         {
             // Slack's time, not the computer's: a clock that runs fast would hide new items
-            _toastBaseline = _items.Count > 0 ? _items.Values.Max(i => i.Ts) : now.ToUnixTimeMilliseconds() / 1000m;
+            _toastBaseline = (_slackNow ?? now).ToUnixTimeMilliseconds() / 1000m;
             _toasted.UnionWith(_items.Keys);
             return;
         }
@@ -465,6 +466,7 @@ public sealed class SlackMonitor : BackgroundService
         catch (JsonException) { throw new SlackErrorException("Slack returned an unreadable response."); }
         if (body is not null && Bool(body["ok"]))
         {
+            _slackNow = response.Headers.Date;
             headers?.Invoke(response.Headers);
             return body;
         }
