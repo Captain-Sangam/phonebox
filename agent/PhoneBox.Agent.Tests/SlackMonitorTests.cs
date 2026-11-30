@@ -1244,6 +1244,22 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task TheToastHistoryForgetsItemsOlderThanTheOldestMatch()
+    {
+        var (_, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        for (var i = 0; i < 5; i++)
+        {
+            _slack.ConversationMarks["D" + i] = "1.000000";
+            _slack.Direct.Clear(); // the last item leaves, and is now older than the oldest match
+            _slack.Direct.Add(Match("D" + i, Ts(0, 1), im: true));
+            await Poll(monitor);
+        }
+        Assert.Equal(5, Toasts().Count);
+        Assert.Equal(1, monitor.ToastedCount);
+    }
+
+    [Fact]
     public async Task ToastsAreOffByDefault()
     {
         var (_, monitor) = Start(Json());

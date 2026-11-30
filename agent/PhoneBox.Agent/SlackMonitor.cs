@@ -95,6 +95,7 @@ public sealed class SlackMonitor : BackgroundService
     private decimal? _toastBaseline; // when the toasts started: the first successful poll with the option on
     private readonly HashSet<string> _toasted = new(StringComparer.Ordinal); // items present then, or toasted since
     private DateTimeOffset? _slackNow; // the Date of Slack's last successful answer
+    internal int ToastedCount => _toasted.Count;
 
     public SlackMonitor(ConfigStore config, PushStore push, ILogger<SlackMonitor> log)
         : this(config, push, log, CreateHandler(), TimeProvider.System) { }
@@ -338,7 +339,7 @@ public sealed class SlackMonitor : BackgroundService
         if (!IsActive(token)) return;
         _published = new(new(true, null, now.ToUnixTimeMilliseconds(), unread.Count, capped,
             unread.Take(MaxPhoneItems).Select(Project).ToArray()), token);
-        Toast(unread, now);
+        Toast(unread, now, matches.Min(m => ParseTs(Text(m["ts"]))) ?? decimal.MinValue);
     }
 
     /// <summary>
@@ -350,8 +351,11 @@ public sealed class SlackMonitor : BackgroundService
     /// shows one toast at a time, so a poll sends one at most: two or more new items make a summary titled with their
     /// number ("Slack (5)") that names up to two senders and the number of the other senders ("Ann, Bob +1").
     /// The baseline is Slack's time at that poll (the Date of its last answer), or the computer's clock when Slack sent none.
+    /// An item is remembered as toasted until it is at or before the baseline or older than <paramref name="oldest"/>, the
+    /// oldest match of this poll's two searches: it can then never toast or never be found again. When both searches are
+    /// empty, only the baseline prunes, so one empty answer from Slack does not wipe the history.
     /// </summary>
-    private void Toast(List<Item> unread, DateTimeOffset now)
+    private void Toast(List<Item> unread, DateTimeOffset now, decimal oldest)
     {
         if (!ToastWanted(_config.Get()))
         {
@@ -369,6 +373,7 @@ public sealed class SlackMonitor : BackgroundService
         }
         var fresh = unread.Where(i => i.Ts > baseline && !_toasted.Contains(i.Id)).OrderBy(i => i.Ts).Select(Project).ToList();
         _toasted.UnionWith(unread.Where(i => i.Ts > baseline).Select(i => i.Id)); // the summarised ones too
+        _toasted.RemoveWhere(id => ParseTs(id[(id.LastIndexOf(':') + 1)..]) is not { } ts || ts <= baseline || ts < oldest);
         void Notify(string title, string text) => _push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text }));
         if (fresh.Count == 0) return;
         if (fresh.Count == 1)
