@@ -63,7 +63,7 @@ public sealed class SlackMonitor : BackgroundService
     /// A search match. Conversation: null for a direct message, whose conversation is the sender. SeenAt: the poll that
     /// first found it; its read mark must be fetched after that (see Unread).
     /// </summary>
-    private sealed record Item(string Id, string Channel, string? Thread, decimal Ts, string Kind, string? UserId, string? Username,
+    internal sealed record Item(string Id, string Channel, string? Thread, decimal Ts, string Kind, string? UserId, string? Username,
         string? Conversation, string Text, DateTimeOffset SeenAt = default, bool InMentions = false, bool InDirect = false)
     {
         /// <summary>A thread reply's read mark is its thread's; any other item's is its conversation's.</summary>
@@ -142,11 +142,9 @@ public sealed class SlackMonitor : BackgroundService
         return includeText && TextWanted(cfg) && fresh ? s : s with { Items = s.Items.Select(m => m with { Text = null }).ToArray() };
     }
 
-    private bool IsActive(string token)
-    {
-        var cfg = _config.Get();
-        return cfg.Slack.Enabled && WidgetWanted(cfg) && TokenOf(cfg) == token;
-    }
+    private bool IsActive(string token) => IsActive(_config.Get(), token);
+
+    private static bool IsActive(AgentConfig cfg, string token) => cfg.Slack.Enabled && WidgetWanted(cfg) && TokenOf(cfg) == token;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -194,7 +192,14 @@ public sealed class SlackMonitor : BackgroundService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (!IsActive(token)) return; // an answer for an old token or a removed widget: the next turn starts over
+            var current = _config.Get();
+            if (!IsActive(current, token)) return; // an answer for an old token or a removed widget: the next turn starts over
+            if (!ToastWanted(current))
+            {
+                // turned off while this poll waited: as in Tick, so turning it on again before the next turn starts a new baseline
+                _toastBaseline = null;
+                _toasted.Clear();
+            }
             var message = Redact(UserError(ex), token);
             var end = _time.GetUtcNow();
             if (ex is SlackErrorException { Auth: true })
@@ -339,7 +344,7 @@ public sealed class SlackMonitor : BackgroundService
         if (!IsActive(token)) return;
         _published = new(new(true, null, now.ToUnixTimeMilliseconds(), unread.Count, capped,
             unread.Take(MaxPhoneItems).Select(Project).ToArray()), token);
-        Toast(unread, slackNow);
+        Toast(unread, slackNow, token);
     }
 
     /// <summary>
@@ -353,11 +358,14 @@ public sealed class SlackMonitor : BackgroundService
     /// Slack's time at a poll is the Date of its mention search's answer, or the computer's clock when Slack sent none; the
     /// baseline is Slack's time at that poll. An item is remembered as toasted while the list holds it, unless it is at or
     /// before the baseline (it can never toast). Any other item is forgotten once it is more than a day older than
-    /// <paramref name="slackNow"/>, Slack's time at this poll.
+    /// <paramref name="slackNow"/>, Slack's time at this poll. Slack, the widget, the poll's token and the option are checked
+    /// on one config read, so a save that turns Slack off or swaps the token at the end of a poll sends no old names.
     /// </summary>
-    private void Toast(List<Item> unread, DateTimeOffset slackNow)
+    internal void Toast(List<Item> unread, DateTimeOffset slackNow, string token)
     {
-        if (!ToastWanted(_config.Get()))
+        var cfg = _config.Get();
+        if (!IsActive(cfg, token)) return; // Slack off or a new token since the poll's last check: the next turn resets
+        if (!ToastWanted(cfg))
         {
             // turned off while this poll waited: as in Tick, so turning it on again before the next turn starts a new baseline
             _toastBaseline = null;

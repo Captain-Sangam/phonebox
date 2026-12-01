@@ -1179,6 +1179,46 @@ public sealed class SlackMonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task TurningTheToastOptionOffDuringAFailedPollAndOnBeforeTheNextStartsANewBaseline()
+    {
+        _slack.ConversationMarks["D1"] = "1.000000";
+        var (store, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _slack.Direct.Add(Match("D1", Ts(0, 1), im: true)); // arrives while the option is off
+        _slack.OnCall = method => { if (method == "search.messages") Assert.Null(store.Save(Json(toast: false))); };
+        _slack.Override = method => method == "search.messages" ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : null;
+        await Poll(monitor); // off while this poll waits for Slack, and the poll fails
+        _slack.OnCall = null;
+        _slack.Override = null;
+        Assert.Null(store.Save(Json(toast: true)));
+        await Poll(monitor); // on again before this turn, after the one-minute back-off: a new baseline
+        Assert.Equal(1, monitor.Snapshot(true).Count);
+        Assert.Empty(Toasts());
+    }
+
+    [Fact]
+    public async Task NoToastWhenSlackIsTurnedOffOrTheTokenChangesBeforeTheToast()
+    {
+        // no await between the poll's last check and the toast, so a test through Tick cannot save there: the toast is called directly
+        var (store, monitor) = Start(Json(toast: true));
+        await monitor.Tick(CancellationToken.None); // the baseline
+        _time.Now += TimeSpan.FromMinutes(1);
+        var ts = Ts(0, 1);
+        List<SlackMonitor.Item> unread = [new("D1:" + ts, "D1", null, SlackMonitor.ParseTs(ts)!.Value, "dm", "UANN", "ann", null, "hello")];
+        foreach (var json in new[] { Json(enabled: false, toast: true), Json(token: "xoxp-new-token-2", toast: true) })
+        {
+            Assert.Null(store.Save(json));
+            monitor.Toast(unread, _time.Now, Token);
+        }
+        Assert.Empty(Toasts());
+        Assert.Equal(0, monitor.ToastedCount); // the history is not touched
+
+        Assert.Null(store.Save(Json(toast: true)));
+        monitor.Toast(unread, _time.Now, Token); // the poll's token is still active: the same item toasts
+        Assert.Single(Toasts());
+    }
+
+    [Fact]
     public async Task TheBaselineIsInSlacksTimeWhenTheComputersClockRunsFast()
     {
         _slack.Date = _time.Now.AddHours(-1); // the computer's clock is an hour ahead of Slack's
